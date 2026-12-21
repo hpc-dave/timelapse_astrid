@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -249,3 +250,82 @@ def test_segment_key_tracks_entry_options_and_source(tmp_path):
     assert k != segment_key(e, replace(opts, align_mode="none"), det)
     os.utime(src, ns=(0, 0))
     assert k != segment_key(e, opts, det)
+
+
+def test_own_output_is_not_a_source_video(tmp_path):
+    from babylapse.pipeline import is_own_output, source_videos
+
+    out = tmp_path / "timelapse.mp4"
+    for rel in ("a.mp4", "timelapse.mp4", "timelapse_segments/seg_1.mp4", ".babylapse_x/part.mp4",
+                "sub/b.mov", "other_segments/c.mp4"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b"x")
+    assert is_own_output(str(out), out) and not is_own_output(tmp_path / "a.mp4", None)
+    found = {f.relative_to(tmp_path).as_posix() for f in source_videos([tmp_path], out)}
+    assert found == {"a.mp4", "sub/b.mov", "other_segments/c.mp4"}
+
+
+def test_manifest_tag_roundtrip():
+    from babylapse.metadata import manifest_tag, parse_manifest
+
+    tag = manifest_tag(speed=2.0, segments=["k1", "k2"])
+    assert parse_manifest({"format": {"tags": {"comment": tag}}})["segments"] == ["k1", "k2"]
+    assert parse_manifest({"format": {"tags": {"comment": "shot on my phone"}}}) is None
+    assert parse_manifest({"format": {"tags": {"comment": "[1, 2]"}}}) is None
+    assert parse_manifest({}) is None
+
+
+@pytest.mark.parametrize("manifest, keys, speed, expected", [
+    (None, ["a", "b"], 1.0, 0),                                    # not made by babylapse
+    ({"babylapse": 1, "speed": 1.0, "segments": ["a"]}, ["a", "b", "c"], 1.0, 1),  # later videos: append
+    ({"babylapse": 1, "speed": 1.0, "segments": ["a", "b"]}, ["a", "b"], 1.0, 2),  # up to date
+    ({"babylapse": 1, "speed": 1.0, "segments": ["a", "b"]}, ["z", "a", "b"], 1.0, 0),  # earlier video
+    ({"babylapse": 1, "speed": 1.0, "segments": ["a", "b"]}, ["a", "x", "c"], 1.0, 0),  # clip changed
+    ({"babylapse": 1, "speed": 1.0, "segments": ["a"]}, ["a", "b"], 2.0, 0),       # speed changed
+])
+def test_appendable(tmp_path, monkeypatch, manifest, keys, speed, expected):
+    from babylapse import pipeline
+
+    out = tmp_path / "timelapse.mp4"
+    assert pipeline.appendable(out, keys, speed, log=lambda *_: None) == 0  # no timelapse yet
+    out.write_bytes(b"x")
+    monkeypatch.setattr(pipeline, "read_manifest", lambda path: manifest)
+    assert pipeline.appendable(out, keys, speed, log=lambda *_: None) == expected
+
+
+def test_plan_file_keeps_settings_next_to_videos(tmp_path):
+    from babylapse.pipeline import PlanEntry, load_plan, load_settings, save_plan
+
+    f = tmp_path / "plan.json"
+    entry = PlanEntry("a.mp4", "2026-01-01T00:00:00+01:00", "x", 0, 5)
+    save_plan([entry], f)
+    assert isinstance(json.loads(f.read_text()), list)  # no settings: plain list as before
+    save_plan([entry], f, {"length": 4.0})
+    assert json.loads(f.read_text())["settings"] == {"length": 4.0}
+    save_plan([entry, entry], f)  # settings=None keeps the stored ones
+    assert load_settings(f) == {"length": 4.0} and len(load_plan(f)) == 2
+
+
+def test_cli_settings_from_plan_file(tmp_path):
+    from babylapse.cli import parse_args
+
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    plan = tmp_path / "plan.json"
+    args = parse_args([str(videos), "-o", str(tmp_path / "t.mp4"), "--plan", str(plan),
+                       "--length", "4", "--size", "720x1280", "--no-audio", "--align", "none", "--save-settings"])
+    s = args.settings
+    assert s["inputs"] == [str(videos.resolve())] and s["size"] == "720x1280" and s["no_audio"] is True
+    assert "plan" not in s and "save_settings" not in s and "no_cache" not in s
+    plan.write_text(json.dumps({"settings": s, "videos": []}))
+
+    args = parse_args(["--plan", str(plan), "--speed", "2"])  # stored values, except what is given
+    assert args.inputs == [videos.resolve()] and args.output == (tmp_path / "t.mp4").resolve()
+    assert (args.length, args.size, args.no_audio, args.align, args.speed) == (4.0, (720, 1280), True, "none", 2.0)
+    assert args.settings is None  # not saved again without --save-settings
+
+    plan.write_text(json.dumps({"settings": {**s, "align": "sideways"}, "videos": []}))
+    with pytest.raises(SystemExit):
+        parse_args(["--plan", str(plan)])
+    with pytest.raises(SystemExit):
+        parse_args([str(videos), "--save-settings"])  # needs --plan

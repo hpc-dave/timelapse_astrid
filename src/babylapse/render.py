@@ -12,7 +12,7 @@ import numpy as np
 
 from .align import Layout, build_track, params_to_matrix
 from .faces import Face, FaceDetector
-from .metadata import VideoInfo
+from .metadata import VideoInfo, manifest_tag
 from .video import iter_frames
 
 
@@ -103,7 +103,7 @@ def _ffmpeg_segment_cmd(info: VideoInfo, start: float, dur: float, out: Path, op
         cmd += ["-an"]
     cmd += [
         "-c:v", "libx264", "-preset", opts.preset, "-crf", str(opts.crf), "-pix_fmt", "yuv420p",
-        "-t", f"{dur:.3f}", str(out),
+        "-t", f"{dur:.3f}", "-metadata", f"comment={manifest_tag()}", str(out),
     ]
     return cmd
 
@@ -164,13 +164,15 @@ def render_segment(
     return coverage
 
 
-def concat(segments: list[Path], out: Path) -> None:
+def concat(segments: list[Path], out: Path, comment: str | None = None) -> None:
+    """Join ``segments`` without re-encoding; ``comment`` sets the output's comment tag."""
     lst = out.with_suffix(".concat.txt")
     lst.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in segments))
+    meta = ["-metadata", f"comment={comment}"] if comment is not None else []
     try:
         subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
-             "-c", "copy", "-movflags", "+faststart", str(out)],
+             "-c", "copy", *meta, "-movflags", "+faststart", str(out)],
             check=True,
         )
     finally:
@@ -196,7 +198,7 @@ def atempo_chain(factor: float) -> str:
     return ",".join(f"atempo={s:.6g}" for s in steps)
 
 
-def speed_up(src: Path, out: Path, factor: float, opts: RenderOptions) -> None:
+def speed_up(src: Path, out: Path, factor: float, opts: RenderOptions, comment: str | None = None) -> None:
     """Re-encode ``src`` played ``factor`` times faster (``factor < 1`` slows it down).
 
     The frame rate stays at ``opts.fps``: when speeding up, frames are dropped
@@ -209,4 +211,6 @@ def speed_up(src: Path, out: Path, factor: float, opts: RenderOptions) -> None:
         cmd += ["-filter:a", atempo_chain(factor), "-c:a", "aac", "-b:a", "192k"]
     else:
         cmd += ["-an"]
+    if comment is not None:
+        cmd += ["-metadata", f"comment={comment}"]
     subprocess.run(cmd + ["-movflags", "+faststart", str(out)], check=True)

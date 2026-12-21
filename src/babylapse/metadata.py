@@ -11,6 +11,32 @@ from pathlib import Path
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".3gp", ".mts", ".m2ts", ".webm"}
 
+# Every file babylapse writes (clips and timelapses) carries a JSON ``comment`` tag
+# starting with this key, so it is never mistaken for a source video.
+MARKER = "babylapse"
+
+
+def manifest_tag(**fields) -> str:
+    """Value of the ``comment`` tag written into babylapse output."""
+    return json.dumps({MARKER: 1, **fields}, separators=(",", ":"))
+
+
+def parse_manifest(probe: dict) -> dict | None:
+    """The babylapse manifest stored in a probed file, or ``None`` for any other video."""
+    tags = {k.lower(): v for k, v in probe.get("format", {}).get("tags", {}).items()}
+    try:
+        data = json.loads(tags.get("comment", ""))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and MARKER in data else None
+
+
+def read_manifest(path: Path) -> dict | None:
+    try:
+        return parse_manifest(ffprobe(path))
+    except (subprocess.CalledProcessError, ValueError):
+        return None
+
 
 @dataclass
 class VideoInfo:
@@ -24,6 +50,7 @@ class VideoInfo:
     has_audio: bool
     rotation: int = 0  # clockwise degrees the stored frames are turned when displayed (0/90/180/270)
     extra_rotation: int = 0  # clockwise correction applied on top of the metadata (for untagged sideways videos)
+    generated: bool = False  # written by babylapse (a clip or a timelapse), not a source video
 
 
 def with_extra_rotation(info: VideoInfo, degrees: int) -> VideoInfo:
@@ -169,6 +196,7 @@ def probe_video(path: Path, local_tz: tzinfo) -> VideoInfo:
         height=height,
         has_audio=any(s.get("codec_type") == "audio" for s in streams),
         rotation=rot,
+        generated=parse_manifest(probe) is not None,
     )
 
 

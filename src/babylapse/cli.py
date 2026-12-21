@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .align import Layout
-from .pipeline import run
+from .pipeline import load_settings, run
 from .render import RenderOptions
 
 
@@ -33,7 +33,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Take the best 10 s of each baby video, align the face across clips, "
                     "and merge them chronologically with the recording date in the lower right.",
     )
-    p.add_argument("inputs", nargs="+", type=Path, help="video files and/or directories (searched recursively)")
+    p.add_argument("inputs", nargs="*", type=Path,
+                   help="video files and/or directories (searched recursively); "
+                        "may be left out when they are stored in the --plan file")
     p.add_argument("-o", "--output", type=Path, default=Path("timelapse.mp4"), help="output file (default: %(default)s)")
     p.add_argument("--length", type=float, default=10.0, help="seconds taken from each video (default: %(default)s)")
     p.add_argument("--size", type=_size, default=(1080, 1080), help="output WIDTHxHEIGHT (default: 1080x1080)")
@@ -67,7 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plan", type=Path, default=None,
                    help="JSON file with the chosen windows. Written after analysis; if it already exists it is "
                         "reused and only videos not listed in it yet are analysed and added "
-                        "(edit start/end/recorded/rotate/skip by hand to override).")
+                        "(edit start/end/recorded/rotate/skip by hand to override). Settings stored in it "
+                        "with --save-settings are used for every option not given on the command line.")
+    p.add_argument("--save-settings", action="store_true",
+                   help="store the inputs, the output and all other options of this run in the --plan file, "
+                        "next to the list of videos, so later runs only need `babylapse --plan FILE`")
     p.add_argument("--no-rescan", action="store_true",
                    help="with an existing --plan, use it as is and don't look for new videos")
     p.add_argument("--no-cache", action="store_true",
@@ -78,8 +84,79 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# Options that are not stored with --save-settings: they say what this run does, not how the video looks.
+NOT_STORED = {"help", "plan", "save_settings", "analyze_only", "no_rescan", "no_cache"}
+
+
+def _stored_actions(parser: argparse.ArgumentParser) -> dict[str, argparse.Action]:
+    return {a.dest: a for a in parser._actions if a.dest not in NOT_STORED}
+
+
+def _given_on_command_line(argv: list[str] | None) -> set[str]:
+    """Names of the options set explicitly in ``argv`` (as opposed to left at their default)."""
+    parser = build_parser()
+    for a in parser._actions:
+        a.default = argparse.SUPPRESS
+    return set(vars(parser.parse_args(argv)))
+
+
+def _to_json(dest: str, value):
+    if isinstance(value, Path):
+        return str(value.expanduser().resolve())
+    if dest == "size":
+        return f"{value[0]}x{value[1]}"
+    if isinstance(value, list):
+        return [_to_json(dest, v) for v in value]
+    return value
+
+
+def _from_json(parser: argparse.ArgumentParser, action: argparse.Action, value):
+    """Convert a stored value back as if it had been typed on the command line."""
+    def convert(v):
+        if action.type is None or v is None:
+            return v
+        try:
+            return action.type(str(v))
+        except (TypeError, ValueError, argparse.ArgumentTypeError) as exc:
+            parser.error(f"setting {action.dest!r} in the plan file: {exc}")
+
+    out = [convert(v) for v in value] if isinstance(value, list) else convert(value)
+    if action.choices is not None and out not in action.choices:
+        parser.error(f"setting {action.dest!r} in the plan file must be one of {', '.join(action.choices)}")
+    return out
+
+
+def settings_from_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> dict:
+    """The options of ``args`` as stored in a plan file."""
+    return {dest: _to_json(dest, getattr(args, dest)) for dest in _stored_actions(parser)}
+
+
+def apply_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, settings: dict,
+                   given: set[str]) -> None:
+    """Use the stored ``settings`` for every option that is not in ``given``."""
+    actions = _stored_actions(parser)
+    for dest, value in settings.items():
+        if dest not in actions:
+            print(f"warning: ignoring unknown setting {dest!r} in {args.plan}")
+        elif dest not in given:
+            setattr(args, dest, _from_json(parser, actions[dest], value))
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.save_settings and args.plan is None:
+        parser.error("--save-settings needs --plan")
+    if args.plan is not None and args.plan.exists():
+        apply_settings(parser, args, load_settings(args.plan), _given_on_command_line(argv))
+    if not args.inputs:
+        parser.error("no input videos given (on the command line or in the --plan file's settings)")
+    args.settings = settings_from_args(parser, args) if args.save_settings else None
+    return args
+
+
 def main(argv: list[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
+    args = parse_args(argv)
     tz = ZoneInfo(args.timezone) if args.timezone else datetime.now().astimezone().tzinfo
     w, h = args.size
     opts = RenderOptions(
@@ -109,6 +186,7 @@ def main(argv: list[str] | None = None) -> None:
         auto_rotate=not args.no_auto_rotate,
         rescan=not args.no_rescan,
         cache=not args.no_cache,
+        settings=args.settings,
     )
 
 
